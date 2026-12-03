@@ -14,71 +14,70 @@ export interface SteamGame {
   playtime_2weeks: number;
 }
 
+export const DEFAULT_STEAM_COMMUNITY_URL = 'https://steamcommunity.com/profiles';
+
+/**
+ * Read-only client for the PUBLIC Steam Community XML pages.
+ * It never logs in, never sends credentials and needs no API key.
+ * STEAM_COMMUNITY_URL can override the base URL (used by the tests to point at a local mock).
+ */
 export class SteamClient {
   private readonly steamId: string;
-  private readonly PUBLIC_BASE_URL = 'https://steamcommunity.com/profiles';
+  private readonly baseUrl: string;
 
-  constructor(steamId: string) {
+  constructor(steamId: string, baseUrl: string = process.env.STEAM_COMMUNITY_URL || DEFAULT_STEAM_COMMUNITY_URL) {
     const cleanedId = steamId.trim();
     if (!/^\d{17}$/.test(cleanedId)) {
       throw new Error('Steam IDs must be 17-digit Steam64 values.');
     }
     this.steamId = cleanedId;
+    this.baseUrl = baseUrl.replace(/\/$/, '');
   }
 
+  /** Returns null when the profile does not exist or Steam is unreachable. */
   async getPlayerSummary(): Promise<SteamSummary | null> {
-    const url = `${this.PUBLIC_BASE_URL}/${this.steamId}/?xml=1`;
+    const url = `${this.baseUrl}/${this.steamId}/?xml=1`;
 
     try {
-      const response = await axios.get(url, { timeout: 10000 });
+      const response = await axios.get(url, { timeout: 10000, responseType: 'text', transformResponse: (d) => d });
       const xml = String(response.data ?? '');
 
-      const steamID =
-        xml.match(/<steamID><!\[CDATA\[(.*?)\]\]><\/steamID>/)?.[1] ||
-        xml.match(/<steamID>(.*?)<\/steamID>/)?.[1] ||
-        null;
-      const onlineState = xml.match(/<onlineState>(.*?)<\/onlineState>/)?.[1] || null;
-      const avatarFull =
-        xml.match(/<avatarFull><!\[CDATA\[(.*?)\]\]><\/avatarFull>/)?.[1] ||
-        xml.match(/<avatarFull>(.*?)<\/avatarFull>/)?.[1] ||
-        null;
-      const privacyState = xml.match(/<privacyState>(.*?)<\/privacyState>/)?.[1] || 'private';
+      const steamID = tag(xml, 'steamID');
+      if (!steamID || /<error>/i.test(xml)) {
+        return null; // "The specified profile could not be found."
+      }
 
       return {
         personaname: steamID,
-        personastate: onlineState,
-        avatar: avatarFull,
-        is_private: privacyState !== 'public'
+        personastate: tag(xml, 'onlineState'),
+        avatar: tag(xml, 'avatarFull'),
+        is_private: (tag(xml, 'privacyState') || 'private') !== 'public'
       };
     } catch (_error) {
       return null;
     }
   }
 
+  /** Returns [] when the profile is private, empty, or Steam is unreachable. */
   async getOwnedGames(): Promise<SteamGame[]> {
-    const url = `${this.PUBLIC_BASE_URL}/${this.steamId}/games/?tab=all&xml=1`;
+    const url = `${this.baseUrl}/${this.steamId}/games/?tab=all&xml=1`;
 
     try {
-      const response = await axios.get(url, { timeout: 10000 });
+      const response = await axios.get(url, { timeout: 10000, responseType: 'text', transformResponse: (d) => d });
       const xml = String(response.data ?? '');
       const games: SteamGame[] = [];
-      const gameMatches = xml.matchAll(/<game>([\s\S]*?)<\/game>/g);
 
-      for (const match of gameMatches) {
+      for (const match of xml.matchAll(/<game>([\s\S]*?)<\/game>/g)) {
         const content = match[1];
-        const appid = content.match(/<appID>(.*?)<\/appID>/)?.[1];
-        const name =
-          content.match(/<name><!\[CDATA\[(.*?)\]\]><\/name>/)?.[1] ||
-          content.match(/<name>(.*?)<\/name>/)?.[1];
-        const hoursOnRecord = content.match(/<hoursOnRecord>(.*?)<\/hoursOnRecord>/)?.[1];
-        const hoursLast2Weeks = content.match(/<hoursLast2Weeks>(.*?)<\/hoursLast2Weeks>/)?.[1];
+        const appid = tag(content, 'appID');
+        const name = tag(content, 'name');
 
         if (appid && name) {
           games.push({
             appid: Number.parseInt(appid, 10),
             name,
-            playtime_forever: Number.parseFloat((hoursOnRecord || '0').replace(/,/g, '')) * 60,
-            playtime_2weeks: Number.parseFloat((hoursLast2Weeks || '0').replace(/,/g, '')) * 60
+            playtime_forever: hours(tag(content, 'hoursOnRecord')) * 60,
+            playtime_2weeks: hours(tag(content, 'hoursLast2Weeks')) * 60
           });
         }
       }
@@ -88,4 +87,15 @@ export class SteamClient {
       return [];
     }
   }
+}
+
+function tag(xml: string, name: string): string | null {
+  const match = xml.match(new RegExp(`<${name}>(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([\\s\\S]*?))</${name}>`));
+  const value = match ? (match[1] ?? match[2]) : null;
+  return value && value.trim() ? value.trim() : null;
+}
+
+function hours(value: string | null): number {
+  const parsed = Number.parseFloat((value || '0').replace(/,/g, ''));
+  return Number.isFinite(parsed) ? parsed : 0;
 }

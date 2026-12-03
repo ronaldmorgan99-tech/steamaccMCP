@@ -1,6 +1,7 @@
 import * as dotenv from 'dotenv';
 
-dotenv.config();
+// quiet: dotenv must never write to stdout (it would corrupt the stdio MCP stream)
+dotenv.config({ quiet: true });
 
 export function normalizeSteamId(value?: string): string | null {
   const candidate = value?.trim();

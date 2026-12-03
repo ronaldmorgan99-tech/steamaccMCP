@@ -1,115 +1,72 @@
-# Steam MCP Server (TypeScript + React)
+# Steam MCP Server
 
-A Model Context Protocol (MCP) server with a small web status page. It connects to Steam using public profile data and does not require a Steam Web API key.
+A small, **read-only** [MCP](https://modelcontextprotocol.io) server for public Steam data. It never signs in to Steam and needs no password or API key. It reads the public Steam Community profile pages.
 
-## Why the site may not load
+| Tool | What it does |
+| --- | --- |
+| `get_player_summary` | Profile name, online status, public/private |
+| `get_library` | Owned games and playtime (top 20) from a public profile |
 
-If you followed older instructions (like `python main.py`), the app will not start because this repo now runs on Node.js/TypeScript and the entrypoint is `server.ts`.
+Both tools take an optional `steam_id` (17-digit Steam64 ID). If you leave it out, `STEAM_USER_ID` is used.
 
-Use the commands in this README instead.
+## Quick start (one block)
 
-## Features
-
-- `get_player_summary`: Public profile status and basic profile details.
-- `get_library`: Owned games and playtime summary (public data).
-- OAuth mock endpoints for tools that require an OAuth flow:
-  - `/oauth/authorize`
-  - `/oauth/token`
-- SSE endpoint for MCP clients:
-  - `/mcp/sse`
-
-## Prerequisites
-
-- Node.js 20+
-- npm 10+
-
-## Setup
-
-1. Create a `.env` file in the repo root:
-
-```env
-STEAM_USER_ID=your_17_digit_steam_id
-APP_URL=http://localhost:3000
-PORT=3000
-```
-
-2. Install dependencies:
-
-```bash
-npm install
-```
-
-3. Run in development:
-
-```bash
-npm run dev
-```
-
-The app listens on `http://localhost:3000`.
-
-## Grok MCP setup
-
-This project is meant to be connected to Grok as an MCP server over SSE.
-
-### SSE endpoint
-
-```text
-http://localhost:3000/mcp/sse
-```
-
-When deployed to a public host, use the public HTTPS URL instead:
-
-```text
-https://your-domain.example/mcp/sse
-```
-
-### Example Grok MCP config
-
-Use a config like this in the Grok MCP client settings or your local MCP launcher:
+Add this to your MCP client config (Grok Bot, Claude Desktop, Cursor, …). Needs Node 20+.
 
 ```json
 {
   "mcpServers": {
     "steam": {
       "command": "npx",
-      "args": ["tsx", "server.ts"],
-      "env": {
-        "STEAM_USER_ID": "YOUR_STEAM64_ID",
-        "PORT": "3000",
-        "APP_URL": "http://localhost:3000"
-      }
+      "args": ["-y", "github:ronaldmorgan99-tech/steamaccMCP"],
+      "env": { "STEAM_USER_ID": "YOUR_17_DIGIT_STEAM64_ID" }
     }
   }
 }
 ```
 
-### Example prompts to test in Grok
+That's it. `env` is optional: without it, just pass `steam_id` when you ask (for example "show the library for 7656119…").
+Find your Steam64 ID at <https://steamid.io>. Your profile and game details must be set to **public**.
 
-- "What is my Steam profile?"
-- "Show me my top 10 games."
-- "How many hours have I spent in my library?"
-- "Give me my Steam profile summary."
-
-### Required environment values
-
-- `STEAM_USER_ID`: Your 17-digit Steam64 ID
-- `APP_URL`: The public base URL for OAuth discovery and self-referential links
-- `PORT`: The port the server listens on
-
-## Production build
+### From a clone
 
 ```bash
-npm run build
-npm run preview
+git clone https://github.com/ronaldmorgan99-tech/steamaccMCP && cd steamaccMCP
+npm install
+npm start            # stdio MCP server (same as the npx command)
+```
+
+Optional: copy `.env.example` to `.env` to set `STEAM_USER_ID` once.
+
+## Remote / URL clients (HTTP)
+
+```bash
+npm run start:http   # or: npx -y github:ronaldmorgan99-tech/steamaccMCP --http
+```
+
+Listens on `http://localhost:3000` (change with `PORT`):
+
+- Streamable HTTP (recommended): `http://localhost:3000/mcp`
+- Legacy SSE: `http://localhost:3000/mcp/sse`
+- Health check: `/healthz`
+- Mock OAuth discovery/authorize/token endpoints (for clients that insist on OAuth; they hand out fake tokens and protect nothing)
+
+To use it from a cloud client, expose the port over HTTPS (for example a tunnel) and set `APP_URL` to that public URL.
+
+## Development
+
+```bash
+npm run dev     # HTTP server + React status page with hot reload
+npm run lint    # type-check
+npm test        # end-to-end tests over stdio, Streamable HTTP and SSE (uses a local fake of Steam, never real Steam)
+npm run build   # build the status page into dist/
 ```
 
 ## Troubleshooting
 
-- **Blank/no site**: Confirm you're opening `http://localhost:3000` (not another Vite default port).
-- **Command not found / Python errors**: You're using outdated Python instructions; use npm commands above.
-- **No Steam data**: Ensure Steam profile and game details are public, and `STEAM_USER_ID` is set.
-- **Grok cannot connect**: Confirm the SSE endpoint is reachable and the server is running at the same URL your client is configured to use.
-- **OAuth discovery fails**: Set `APP_URL` correctly for the deployment environment.
+- **"No valid Steam ID"**: pass `steam_id` or set `STEAM_USER_ID` to a 17-digit Steam64 ID (not your username).
+- **"No games found"**: the profile or its *Game details* privacy setting isn't public.
+- **Old `python main.py` instructions**: ignore them; this is a Node/TypeScript project.
 
 ## License
 
