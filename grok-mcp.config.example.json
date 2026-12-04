@@ -2,12 +2,8 @@
   "mcpServers": {
     "steam": {
       "command": "npx",
-      "args": ["tsx", "server.ts"],
-      "env": {
-        "STEAM_USER_ID": "YOUR_STEAM64_ID",
-        "PORT": "3000",
-        "APP_URL": "http://localhost:3000"
-      }
+      "args": ["-y", "github:ronaldmorgan99-tech/steamaccMCP"],
+      "env": { "STEAM_USER_ID": "YOUR_17_DIGIT_STEAM64_ID" }
     }
   }
 }

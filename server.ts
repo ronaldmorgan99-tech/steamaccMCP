@@ -1,32 +1,17 @@
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
-import { z } from 'zod';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import cors from 'cors';
 import crypto from 'crypto';
-import { getAppUrl, getPort, getSteamUserId, normalizeSteamId } from './src/config';
-import { SteamClient } from './src/steam-client';
+import { getAppUrl, getPort } from './src/config';
+import { createSteamMcpServer } from './src/mcp-tools';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const authCodes = new Map<string, { redirectUri: string; clientId?: string; scope?: string; expiresAt: number }>();
-
-function resolveSteamId(steamIdOverride?: string): string | null {
-  const candidate = steamIdOverride?.trim() || process.env.STEAM_USER_ID?.trim();
-  if (!candidate) {
-    return null;
-  }
-
-  const normalized = normalizeSteamId(candidate);
-  if (normalized) {
-    return normalized;
-  }
-
-  return null;
-}
 
 async function startServer() {
   const app = express();
@@ -178,97 +163,78 @@ async function startServer() {
     });
   });
 
-  const mcpServer = new McpServer({
-    name: 'Steam MCP Server',
-    version: '1.0.0'
-  });
-
-  mcpServer.tool('get_player_summary', { steam_id: z.string().optional() }, async ({ steam_id }) => {
-    const steamId = resolveSteamId(steam_id) ?? (() => {
-      try {
-        return getSteamUserId();
-      } catch (_error) {
-        return null;
+  // --- MCP over HTTP -------------------------------------------------------
+  // Streamable HTTP (current MCP standard): POST /mcp (stateless, one server per request).
+  app.post('/mcp', async (req, res) => {
+    const server = createSteamMcpServer();
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      console.error('MCP /mcp request failed:', error);
+      if (!res.headersSent) {
+        res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
       }
-    })();
-
-    if (!steamId) {
-      return { content: [{ type: 'text', text: 'No valid Steam ID provided. Set STEAM_USER_ID to a valid 17-digit Steam64 ID.' }] };
     }
-
-    const client = new SteamClient(steamId);
-    const summary = await client.getPlayerSummary();
-    if (!summary) {
-      return { content: [{ type: 'text', text: 'Profile not found or the Steam profile is unavailable.' }] };
-    }
-
-    return {
-      content: [{
-        type: 'text',
-        text: `Player: ${summary.personaname ?? 'unknown'}\nStatus: ${summary.personastate ?? 'unknown'}\nPrivate: ${summary.is_private}`
-      }]
-    };
   });
+  const methodNotAllowed = (_req: express.Request, res: express.Response) => {
+    res.status(405).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed. Use POST.' }, id: null });
+  };
+  app.get('/mcp', methodNotAllowed);
+  app.delete('/mcp', methodNotAllowed);
 
-  mcpServer.tool('get_library', { steam_id: z.string().optional() }, async ({ steam_id }) => {
-    const steamId = resolveSteamId(steam_id) ?? (() => {
-      try {
-        return getSteamUserId();
-      } catch (_error) {
-        return null;
-      }
-    })();
-
-    if (!steamId) {
-      return { content: [{ type: 'text', text: 'No valid Steam ID provided. Set STEAM_USER_ID to a valid 17-digit Steam64 ID.' }] };
-    }
-
-    const client = new SteamClient(steamId);
-    const games = await client.getOwnedGames();
-    if (games.length === 0) {
-      return { content: [{ type: 'text', text: 'No games found or the profile is private.' }] };
-    }
-
-    const list = games.slice(0, 20).map((game) => `- ${game.name} (${Math.round(game.playtime_forever / 60)}h)`).join('\n');
-    return {
-      content: [{
-        type: 'text',
-        text: `Top Games:\n${list}${games.length > 20 ? `\n... and ${games.length - 20} more` : ''}`
-      }]
-    };
-  });
-
-  let transport: SSEServerTransport | null = null;
+  // Legacy SSE transport: one transport per connected client, keyed by sessionId.
+  const sseTransports = new Map<string, SSEServerTransport>();
 
   app.get('/mcp/sse', async (_req, res) => {
-    transport = new SSEServerTransport('/mcp/messages', res);
-    await mcpServer.connect(transport);
+    const transport = new SSEServerTransport('/mcp/messages', res);
+    sseTransports.set(transport.sessionId, transport);
+    res.on('close', () => sseTransports.delete(transport.sessionId));
+    await createSteamMcpServer().connect(transport);
   });
 
   app.post('/mcp/messages', async (req, res) => {
-    if (transport) {
-      await transport.handlePostMessage(req, res);
-    } else {
-      res.status(400).send('No active transport');
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : '';
+    const transport = sseTransports.get(sessionId);
+    if (!transport) {
+      return res.status(400).send('No active transport for this sessionId. Connect to /mcp/sse first.');
     }
+    // express.json() already consumed the body, so hand the parsed body to the transport.
+    await transport.handlePostMessage(req, res, req.body);
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
-      appType: 'spa'
-    });
-    app.use(vite.middlewares);
+  // --- Status page ---------------------------------------------------------
+  const distPath = path.resolve(__dirname, 'dist');
+  if (process.env.NODE_ENV !== 'production' && fs.existsSync(path.resolve(__dirname, 'vite.config.ts'))) {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({ server: { middlewareMode: true, hmr: false }, appType: 'spa' });
+      app.use(vite.middlewares);
+    } catch (_error) {
+      registerFallbackPage(app, distPath);
+    }
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
-    });
+    registerFallbackPage(app, distPath);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+function registerFallbackPage(app: express.Express, distPath: string) {
+  if (fs.existsSync(path.resolve(distPath, 'index.html'))) {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => res.sendFile(path.resolve(distPath, 'index.html')));
+    return;
+  }
+  app.get('/', (_req, res) => {
+    res.type('text/plain').send('Steam MCP Server is running.\nStreamable HTTP: POST /mcp\nSSE: GET /mcp/sse\nHealth: /healthz\n');
   });
 }
 
